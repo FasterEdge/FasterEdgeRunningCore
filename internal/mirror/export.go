@@ -103,9 +103,15 @@ func Export(ctx context.Context, src fetch.Source, opt ExportOptions) (*ExportRe
 
 func exportOne(ctx context.Context, src fetch.Source, opt ExportOptions, rel *fetch.Release, repo string,
 	logf func(string, ...any)) (ExportEntry, error) {
+	if err := validateRepo(repo); err != nil {
+		return ExportEntry{}, err
+	}
 	tag := rel.Tag
 	if tag == "" {
 		return ExportEntry{}, fmt.Errorf("release 没有 tag")
+	}
+	if err := validateReleaseRef(repo, tag); err != nil {
+		return ExportEntry{}, err
 	}
 	dir := ReleaseDir(opt.Base, repo, tag)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -118,6 +124,9 @@ func exportOne(ctx context.Context, src fetch.Source, opt ExportOptions, rel *fe
 		}
 		if !matchArch(a.Name, opt.Archs) {
 			continue
+		}
+		if err := validateAssetName(a.Name); err != nil {
+			return ExportEntry{}, err
 		}
 		dst := filepath.Join(dir, a.Name)
 		logf("  取 %s %s", repo, a.Name)

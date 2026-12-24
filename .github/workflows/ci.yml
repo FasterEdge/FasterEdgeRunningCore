@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
       - name: 'gofmt 检查'
         run: |
           unformatted=$(gofmt -l .)
@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
       - name: 'go test -race'
         run: go test -race -count=1 ./...
 
@@ -49,7 +49,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
       # 这些测试带 //go:build linux，在 Windows/macOS 开发机上根本不编译，
       # 因此"非常驻""/proc 观测""内核日志"这三条立论只有在这里才真跑。
       # 单独拉一个 job 是为了让它在 CI 界面上可见——混在 go test ./... 里
@@ -87,7 +87,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
       # 运行核的价值在于“任意平台都能跑”，因此每个受支持平台都必须能被编译，
       # 且编译后的二进制要真的能回答 --help —— 只编译不执行会漏掉 init 分支的
       # 构建错误。

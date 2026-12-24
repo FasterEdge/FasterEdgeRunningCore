@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -103,6 +104,57 @@ func Locator(base, repo, tag, name string) string {
 	return joinBase(base, repoRel(repo, tag)+"/"+name)
 }
 
+// safeSegment 校验镜像路径里的单个名称段。
+//
+// repo 允许 owner/name 两段；tag 与 asset 必须是一段。这里拒绝绝对路径、
+// 盘符、冒号、控制字符与 . / ..，避免恶意 release 清单把文件写到镜像目录
+// 之外，也避免 Windows 上的目录分隔符与数据流语法带来歧义。
+func safeSegment(kind, raw string) error {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return fmt.Errorf("mirror: %s 名称非法: %q", kind, raw)
+	}
+	if strings.ContainsAny(raw, "/\\:") || raw == "." || raw == ".." {
+		return fmt.Errorf("mirror: %s 名称非法: %q", kind, raw)
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("mirror: %s 名称含控制字符: %q", kind, raw)
+		}
+	}
+	if filepath.VolumeName(raw) != "" {
+		return fmt.Errorf("mirror: %s 名称含盘符: %q", kind, raw)
+	}
+	return nil
+}
+
+func validateRepo(repo string) error {
+	parts := strings.Split(repo, "/")
+	if len(parts) != 2 {
+		return fmt.Errorf("mirror: 仓库名必须为 owner/name: %q", repo)
+	}
+	if err := safeSegment("仓库 owner", parts[0]); err != nil {
+		return err
+	}
+	return safeSegment("仓库 name", parts[1])
+}
+
+func validateReleaseRef(repo, tag string) error {
+	if err := validateRepo(repo); err != nil {
+		return err
+	}
+	return safeSegment("tag", tag)
+}
+
+func validateAssetName(name string) error {
+	if err := safeSegment("产物", name); err != nil {
+		return err
+	}
+	if path.Base(name) != name || filepath.Base(name) != name {
+		return fmt.Errorf("mirror: 产物名称必须是纯文件名: %q", name)
+	}
+	return nil
+}
+
 // joinBase 把镜像内的相对路径拼到基址上。
 //
 // 远端基址必须拼成 URL：文件系统路径分隔符会把 `http://host:port` 拆成
@@ -135,6 +187,8 @@ type Store struct {
 	Base string
 	// HTTP 用于远端基址；为 nil 时用带超时的默认客户端。
 	HTTP *http.Client
+	// MaxArchiveBytes 限制单个远端产物的大小；零值使用 fetch.DefaultLimits。
+	MaxArchiveBytes int64
 }
 
 // New 返回绑定到某基址的 Store。本地路径会被清成绝对路径，
@@ -157,6 +211,9 @@ func (s *Store) client() *http.Client {
 
 // LatestRelease 从索引里读某个仓库的最新 tag，再拼成 fetch.Release。
 func (s *Store) LatestRelease(ctx context.Context, repo string) (*fetch.Release, error) {
+	if err := validateRepo(repo); err != nil {
+		return nil, err
+	}
 	idx, err := s.readIndex(ctx)
 	if err != nil {
 		return nil, err
@@ -172,6 +229,9 @@ func (s *Store) LatestRelease(ctx context.Context, repo string) (*fetch.Release,
 
 // Release 读取指定 tag 的产物清单。
 func (s *Store) Release(ctx context.Context, repo, tag string) (*fetch.Release, error) {
+	if err := validateReleaseRef(repo, tag); err != nil {
+		return nil, err
+	}
 	b, err := s.readFile(ctx, ReleasePath(s.Base, repo, tag))
 	if err != nil {
 		return nil, fmt.Errorf("mirror: 读 %s@%s 清单失败: %w", repo, tag, err)
@@ -183,11 +243,20 @@ func (s *Store) Release(ctx context.Context, repo, tag string) (*fetch.Release, 
 	if rel.Tag == "" {
 		rel.Tag = tag
 	}
+	if rel.Tag != tag {
+		return nil, fmt.Errorf("mirror: %s@%s 清单里的 tag 为 %q，与请求不一致", repo, tag, rel.Tag)
+	}
+	if rel.Repo != "" && rel.Repo != repo {
+		return nil, fmt.Errorf("mirror: %s@%s 清单里的仓库为 %q，与请求不一致", repo, tag, rel.Repo)
+	}
 	out := &fetch.Release{Tag: rel.Tag}
 	for _, a := range rel.Assets {
+		if err := validateAssetName(a.Name); err != nil {
+			return nil, fmt.Errorf("mirror: %s@%s 清单含非法产物名: %w", repo, tag, err)
+		}
 		out.Assets = append(out.Assets, fetch.Asset{
 			Name: a.Name,
-			URL:  Locator(s.Base, repo, rel.Tag, a.Name),
+			URL:  Locator(s.Base, repo, tag, a.Name),
 			Size: a.Size,
 		})
 	}
@@ -223,7 +292,11 @@ func (s *Store) downloadHTTP(ctx context.Context, loc, dst string) (int64, error
 	if err != nil {
 		return 0, err
 	}
-	n, copyErr := io.Copy(f, resp.Body)
+	limit := s.MaxArchiveBytes
+	if limit <= 0 {
+		limit = fetch.DefaultLimits().MaxArchiveBytes
+	}
+	n, copyErr := io.Copy(f, io.LimitReader(resp.Body, limit+1))
 	closeErr := f.Close()
 	if copyErr != nil {
 		os.Remove(dst)
@@ -232,6 +305,10 @@ func (s *Store) downloadHTTP(ctx context.Context, loc, dst string) (int64, error
 	if closeErr != nil {
 		os.Remove(dst)
 		return n, closeErr
+	}
+	if n > limit {
+		os.Remove(dst)
+		return n, fmt.Errorf("mirror: 产物超过上限 %d 字节，已中止", limit)
 	}
 	return n, nil
 }

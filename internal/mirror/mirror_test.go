@@ -11,6 +11,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -383,6 +385,95 @@ func TestServeThenRemoteStore(t *testing.T) {
 	}
 	if string(b) != "payload" {
 		t.Fatalf("远端取回内容不对: %q", b)
+	}
+}
+
+func TestStoreDownloadRejectsOversizeHTTP(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("12345"))
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "asset.bin")
+	st := &Store{Base: srv.URL, HTTP: srv.Client(), MaxArchiveBytes: 4}
+	if _, err := st.Download(context.Background(), srv.URL+"/asset.bin", dst); err == nil {
+		t.Fatal("超过上限的远端产物必须被拒绝")
+	}
+	if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		t.Fatalf("超限下载不得留下半截文件: %v", err)
+	}
+}
+
+func TestExportRejectsUnsafeReleasePaths(t *testing.T) {
+	cases := []struct {
+		name  string
+		repo  string
+		tag   string
+		asset string
+	}{
+		{name: "asset traversal", repo: "a/one", tag: "v1.0.20260101", asset: "../escape.bin"},
+		{name: "asset absolute", repo: "a/one", tag: "v1.0.20260101", asset: "/tmp/escape.bin"},
+		{name: "asset nested", repo: "a/one", tag: "v1.0.20260101", asset: "sub/escape.bin"},
+		{name: "asset colon", repo: "a/one", tag: "v1.0.20260101", asset: "C:escape.bin"},
+		{name: "asset control", repo: "a/one", tag: "v1.0.20260101", asset: "bad\x1f.bin"},
+		{name: "repo traversal", repo: "../one", tag: "v1.0.20260101", asset: "ok-linux-amd64.tar.gz"},
+		{name: "repo too many parts", repo: "a/b/c", tag: "v1.0.20260101", asset: "ok-linux-amd64.tar.gz"},
+		{name: "tag traversal", repo: "a/one", tag: "../v1", asset: "ok-linux-amd64.tar.gz"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := newFake()
+			src.add(tc.repo, tc.tag, map[string][]byte{tc.asset: []byte("payload")})
+			base := t.TempDir()
+			res, err := Export(context.Background(), src, ExportOptions{
+				Base: base, Repos: []string{tc.repo}, Archs: []string{"amd64"},
+			})
+			if err != nil {
+				t.Fatalf("Export 不应整体失败: %v", err)
+			}
+			if len(res.Repos) != 0 || len(res.Warnings) == 0 {
+				t.Fatalf("恶意路径应被拒绝并记录告警: %+v", res)
+			}
+			if _, err := os.Stat(filepath.Join(filepath.Dir(base), "escape.bin")); !os.IsNotExist(err) {
+				t.Fatalf("不得把文件写到镜像目录外: %v", err)
+			}
+		})
+	}
+}
+
+func TestStoreRejectsUnsafeReleaseManifest(t *testing.T) {
+	base := t.TempDir()
+	dir := ReleaseDir(base, "a/one", "v1.0.20260101")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := Release{
+		SchemaVersion: SchemaVersion,
+		Repo:          "a/one",
+		Tag:           "v1.0.20260101",
+		Assets:        []Asset{{Name: "../escape.bin"}},
+	}
+	if err := writeJSON(ReleasePath(base, "a/one", "v1.0.20260101"), manifest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(base).Release(context.Background(), "a/one", "v1.0.20260101"); err == nil {
+		t.Fatal("清单中的越界产物名必须被拒绝")
+	}
+	if _, err := New(base).LatestRelease(context.Background(), "../one"); err == nil {
+		t.Fatal("非法仓库名必须被拒绝")
+	}
+
+	badTag := Release{
+		SchemaVersion: SchemaVersion,
+		Repo:          "a/one",
+		Tag:           "v1.0.20260102",
+		Assets:        []Asset{{Name: "ok-linux-amd64.tar.gz"}},
+	}
+	if err := writeJSON(ReleasePath(base, "a/one", "v1.0.20260101"), badTag); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(base).Release(context.Background(), "a/one", "v1.0.20260101"); err == nil {
+		t.Fatal("清单中的 tag 与请求不一致时必须被拒绝")
 	}
 }
 
